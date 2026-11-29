@@ -1,90 +1,200 @@
-// Single Arduino Uno: plays a WAV file from an SD card through a PAM8403 amplifier.
-//
-// Wiring:
-//   SD reader  VCC -> 5V, GND -> GND, MOSI(DI) -> 11, MISO(DO) -> 12, SCK(CLK) -> 13, CS -> 10
-//   Pin 9 -> resistor (1k to 10k) -> PAM8403 L input
-//   Arduino GND -> PAM8403 G and GND, Arduino 5V -> PAM8403 5V
-//   Speaker -> PAM8403 L+ and L-
-//
-// SD card: FAT32, with the WAV in the root folder.
-// WAV format: 8-bit, mono, 16 kHz or lower. File name: 8 characters or fewer before ".wav".
-//
-// Serial Monitor (9600 baud) commands:
-//   p = play, s = stop, + = louder, - = quieter
+// ============================================================
+// Cat Audio Arduino - speaker on pin 9
+// Plays cat sounds while the "FULL" input (D2) is HIGH.
+// ============================================================
 
-#include <SD.h>
-#include <TMRpcm.h>
+const int SPEAKER_PIN = 9;
+const int FULL_INPUT  = 2;   // from bin Arduino D10
 
-const int SD_CS_PIN = 10;
-const int AUDIO_PIN = 9;           // fixed by TMRpcm on an Uno
-const char* FILE_NAME = "screech.wav";
+// --- Playback state machine ---
+enum SoundState { IDLE, MEOW, YOWL, CHIRP, HISS, PAUSE };
+SoundState state = IDLE;
+SoundState pending = IDLE;      // what to play after the pause
+unsigned long stateStart = 0;
+unsigned long lastToneStep = 0;
+int toneStep = 0;
+int toneFreq = 0;
+bool toneOn = false;
 
-TMRpcm audio;
-int volumeLevel = 5;               // 0 to 7
-bool autoRepeat = true;            // keeps playing the file until you press s
+// pause length between sounds (randomized)
+unsigned long pauseLen = 0;
 
 void setup() {
+  pinMode(SPEAKER_PIN, OUTPUT);
+  pinMode(FULL_INPUT, INPUT);   // bin Arduino drives it; use INPUT_PULLDOWN if needed
+  noTone(SPEAKER_PIN);
+  randomSeed(analogRead(A0));
   Serial.begin(9600);
-
-  audio.speakerPin = AUDIO_PIN;
-  audio.setVolume(volumeLevel);
-  audio.quality(0);
-
-  Serial.println("Starting SD card...");
-  if (!SD.begin(SD_CS_PIN)) {
-    Serial.println("SD FAILED. Check:");
-    Serial.println(" - Card is FAT32 and fully inserted");
-    Serial.println(" - MOSI 11, MISO 12, SCK 13, CS 10");
-    Serial.println(" - Reader VCC is on 5V and GND on GND");
-    while (true) { delay(1000); }
-  }
-  Serial.println("SD OK");
-
-  if (!SD.exists(FILE_NAME)) {
-    Serial.print(FILE_NAME);
-    Serial.println(" NOT FOUND in the root folder");
-    Serial.println("Check the name (hidden .wav.wav?) and that it is not in a folder");
-    while (true) { delay(1000); }
-  }
-  Serial.print(FILE_NAME);
-  Serial.println(" found");
-
-  Serial.println("Commands: p = play, s = stop, + = louder, - = quieter");
-  audio.play(FILE_NAME);
-  Serial.println("Playing...");
+  Serial.println("Cat audio ready.");
 }
 
 void loop() {
-  // restart the file when it ends, if repeat is on
-  if (autoRepeat && !audio.isPlaying()) {
-    delay(300);
-    audio.play(FILE_NAME);
+  bool full = (digitalRead(FULL_INPUT) == HIGH);
+
+  if (!full) {
+    if (state != IDLE) {
+      noTone(SPEAKER_PIN);
+      state = IDLE;
+      Serial.println("Audio: quiet");
+    }
+    return;
   }
 
-  if (Serial.available()) {
-    char c = Serial.read();
-
-    if (c == 'p') {
-      autoRepeat = true;
-      if (!audio.isPlaying()) audio.play(FILE_NAME);
-      Serial.println("Playing");
-    }
-    else if (c == 's') {
-      autoRepeat = false;
-      audio.stopPlayback();
-      Serial.println("Stopped");
-    }
-    else if (c == '+') {
-      volumeLevel = min(volumeLevel + 1, 7);
-      audio.setVolume(volumeLevel);
-      Serial.print("Volume: ");
-      Serial.println(volumeLevel);
-    }
-    else if (c == '-') {
-      volumeLevel = max(volumeLevel - 1, 0);
-      audio.setVolume(volumeLevel);
-      Serial.print("Volume: ");
-      Serial.println(volumeLevel);
-    }
+  if (state == IDLE) {
+    // start the first sound
+    pickNextSound();
+    startSound(pending);
+    return;
   }
+
+  serviceSound();
+}
+
+// ------------------------------------------------------------
+// Pick a random next vocalization
+// ------------------------------------------------------------
+void pickNextSound() {
+  int r = random(0, 5);
+  switch (r) {
+    case 0:
+    case 1: pending = MEOW;  break;
+    case 2: pending = YOWL;  break;
+    case 3: pending = CHIRP; break;
+    case 4: pending = HISS;  break;
+  }
+}
+
+// ------------------------------------------------------------
+// Begin a specific sound
+// ------------------------------------------------------------
+void startSound(SoundState s) {
+  state = s;
+  stateStart = millis();
+  toneStep = 0;
+  toneOn = false;
+  noTone(SPEAKER_PIN);
+}
+
+// ------------------------------------------------------------
+// Non-blocking sound player. Each "toneStep" advances the
+// frequency contour for the current sound.
+// ------------------------------------------------------------
+void serviceSound() {
+  unsigned long now = millis();
+  unsigned long elapsed = now - stateStart;
+
+  switch (state) {
+    // ---- MEOW: rise, wobble hold, fall ----
+    case MEOW: {
+      // Step durations: each toneStep lasts ~6-10 ms
+      if (now - lastToneStep < 7) return;
+      lastToneStep = now;
+
+      if (toneStep < 40) {            // rising 500 -> 950
+        toneFreq = 500 + toneStep * 12;
+        tone(SPEAKER_PIN, toneFreq);
+      } else if (toneStep < 60) {     // held vibrato ~950 +/- 40
+        toneFreq = 950 + ((toneStep % 2) ? 40 : 0);
+        tone(SPEAKER_PIN, toneFreq);
+      } else if (toneStep < 105) {    // falling 950 -> 420
+        toneFreq = 950 - (toneStep - 60) * 10;
+        tone(SPEAKER_PIN, toneFreq);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- YOWL: long rise, long waver, long fall ----
+    case YOWL: {
+      if (now - lastToneStep < 12) return;
+      lastToneStep = now;
+
+      if (toneStep < 90) {            // rising 400 -> 1100
+        toneFreq = 400 + toneStep * 8;
+        tone(SPEAKER_PIN, toneFreq);
+      } else if (toneStep < 150) {    // wavering hold
+        toneFreq = 1100 + ((toneStep % 2) ? 60 : 0);
+        tone(SPEAKER_PIN, toneFreq);
+      } else if (toneStep < 270) {    // falling 1100 -> 350
+        toneFreq = 1100 - (toneStep - 150) * 6;
+        tone(SPEAKER_PIN, toneFreq);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- CHIRP: quick up-down trill ----
+    case CHIRP: {
+      if (now - lastToneStep < 4) return;
+      lastToneStep = now;
+
+      if (toneStep < 13) {            // 600 -> 1200
+        toneFreq = 600 + toneStep * 50;
+        tone(SPEAKER_PIN, toneFreq);
+      } else if (toneStep < 26) {     // 1200 -> 700
+        toneFreq = 1200 - (toneStep - 13) * 50;
+        tone(SPEAKER_PIN, toneFreq);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- HISS: rapid random high bursts with gaps ----
+    case HISS: {
+      // alternate on/off with short random delays
+      static bool hissOn = false;
+      static unsigned long hissChange = 0;
+      if (now - hissChange < (hissOn ? random(4, 12) : random(1, 4))) return;
+      hissChange = now;
+      hissOn = !hissOn;
+
+      if (hissOn) {
+        tone(SPEAKER_PIN, random(3000, 5000));
+        toneStep++;
+      } else {
+        noTone(SPEAKER_PIN);
+      }
+
+      if (toneStep >= 60) {
+        noTone(SPEAKER_PIN);
+        beginPause();
+      }
+      break;
+    }
+
+    // ---- PAUSE: silent gap, then pick next sound ----
+    case PAUSE: {
+      if (now - stateStart >= pauseLen) {
+        pickNextSound();
+        startSound(pending);
+      }
+      break;
+    }
+
+    case IDLE:
+    default:
+      break;
+  }
+}
+
+// ------------------------------------------------------------
+// End the current sound, enter a randomized pause
+// ------------------------------------------------------------
+void beginPause() {
+  noTone(SPEAKER_PIN);
+  state = PAUSE;
+  stateStart = millis();
+  pauseLen = random(400, 1500);
 }
