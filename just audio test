@@ -1,0 +1,226 @@
+// ============================================================
+// AUDIO-ONLY TEST - Cat sounds on pin 9 via Serial Monitor
+// "Less muffled" version: meow/yowl shifted up into the range
+// small speakers actually reproduce, hiss dropped from auto-loop.
+//
+// Wiring: pin 9 -> [1k] -> NPN base; speaker between +5V and
+//         collector; emitter to GND. Common ground.
+//         (Or PAM8403 amp: pin 9 -> [10k] -> L-IN)
+//
+// Serial (9600 baud, Newline):
+//   'm' = meow
+//   'y' = yowl
+//   'c' = chirp
+//   'h' = hiss  (single, on demand only)
+//   'a' = auto-loop meow/yowl/chirp continuously
+//   's' = stop / silence
+// ============================================================
+
+const int SPEAKER_PIN = 9;
+
+enum SoundState { IDLE, MEOW, YOWL, CHIRP, HISS, PAUSE };
+SoundState state        = IDLE;
+SoundState pending      = IDLE;
+
+unsigned long stateStart       = 0;
+unsigned long lastToneStep     = 0;
+int           toneStep         = 0;
+unsigned long pauseLen         = 0;
+
+bool          autoLoop         = false;
+bool          hissOn           = false;
+unsigned long hissChange       = 0;
+
+// ---------- Setup ----------
+void setup() {
+  pinMode(SPEAKER_PIN, OUTPUT);
+  noTone(SPEAKER_PIN);
+  randomSeed(analogRead(A0));
+  Serial.begin(9600);
+  Serial.println("Audio-only test ready (clear version).");
+  Serial.println("Commands: m=meow  y=yowl  c=chirp  h=hiss  a=auto  s=stop");
+}
+
+// ---------- Loop ----------
+void loop() {
+  handleSerial();
+  serviceAudio();
+}
+
+// ---------- Serial commands ----------
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case 'm': case 'M':
+        autoLoop = false;
+        startSound(MEOW);
+        Serial.println("Playing: MEOW");
+        break;
+      case 'y': case 'Y':
+        autoLoop = false;
+        startSound(YOWL);
+        Serial.println("Playing: YOWL");
+        break;
+      case 'c': case 'C':
+        autoLoop = false;
+        startSound(CHIRP);
+        Serial.println("Playing: CHIRP");
+        break;
+      case 'h': case 'H':
+        autoLoop = false;
+        startSound(HISS);
+        Serial.println("Playing: HISS");
+        break;
+      case 'a': case 'A':
+        autoLoop = true;
+        noTone(SPEAKER_PIN);
+        state = IDLE;
+        Serial.println("Auto-loop ON (meow/yowl/chirp)");
+        break;
+      case 's': case 'S':
+        autoLoop = false;
+        noTone(SPEAKER_PIN);
+        state = IDLE;
+        Serial.println("Stopped");
+        break;
+    }
+  }
+}
+
+// ---------- Sound control ----------
+void startSound(SoundState s) {
+  state         = s;
+  stateStart    = millis();
+  lastToneStep  = millis();
+  toneStep      = 0;
+  hissOn        = false;
+  hissChange    = millis();
+  noTone(SPEAKER_PIN);
+}
+
+void beginPause() {
+  noTone(SPEAKER_PIN);
+  state        = PAUSE;
+  stateStart   = millis();
+  pauseLen     = random(400, 1200);
+}
+
+void pickNext() {
+  // HISS removed from auto-loop — it masks the cat sounds and reads
+  // as "static" on small speakers. Send 'h' to hear it on demand.
+  int r = random(0, 3);
+  switch (r) {
+    case 0: pending = MEOW;  break;
+    case 1: pending = YOWL;  break;
+    case 2: pending = CHIRP; break;
+  }
+}
+
+// ---------- Non-blocking audio service ----------
+void serviceAudio() {
+  unsigned long now = millis();
+
+  if (state == IDLE) {
+    if (autoLoop) {
+      pickNext();
+      startSound(pending);
+    }
+    return;
+  }
+
+  switch (state) {
+
+    // ---- MEOW: 700 -> 1100 -> 750 Hz ----
+    // Raised floor from 500 to 700 and stops the fall at ~750 Hz so
+    // it never drops into the range a small speaker can't reproduce.
+    case MEOW: {
+      if (now - lastToneStep < 7) return;
+      lastToneStep = now;
+
+      if (toneStep < 40) {                       // rising 700 -> 1100
+        tone(SPEAKER_PIN, 700 + toneStep * 10);
+      } else if (toneStep < 60) {                // held vibrato ~1100
+        tone(SPEAKER_PIN, 1100 + ((toneStep % 2) ? 40 : 0));
+      } else if (toneStep < 95) {                // falling 1100 -> 750
+        tone(SPEAKER_PIN, 1100 - (toneStep - 60) * 10);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- YOWL: 550 -> 1180 -> 550 Hz ----
+    // Floor raised from 350 to 550.
+    case YOWL: {
+      if (now - lastToneStep < 12) return;
+      lastToneStep = now;
+
+      if (toneStep < 90) {                       // rising 550 -> 1180
+        tone(SPEAKER_PIN, 550 + toneStep * 7);
+      } else if (toneStep < 150) {               // wavering hold
+        tone(SPEAKER_PIN, 1180 + ((toneStep % 2) ? 60 : 0));
+      } else if (toneStep < 250) {               // falling 1180 -> 550
+        tone(SPEAKER_PIN, 1180 - (toneStep - 150) * 7);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- CHIRP: quick up-down trill in the clear range ----
+    case CHIRP: {
+      if (now - lastToneStep < 4) return;
+      lastToneStep = now;
+
+      if (toneStep < 13) {                       // 700 -> 1300
+        tone(SPEAKER_PIN, 700 + toneStep * 50);
+      } else if (toneStep < 26) {                // 1300 -> 800
+        tone(SPEAKER_PIN, 1300 - (toneStep - 13) * 50);
+      } else {
+        noTone(SPEAKER_PIN);
+        beginPause();
+        return;
+      }
+      toneStep++;
+      break;
+    }
+
+    // ---- HISS: on-demand only, not in auto-loop ----
+    case HISS: {
+      if (now - hissChange < (hissOn ? random(4, 12) : random(1, 4))) return;
+      hissChange = now;
+      hissOn = !hissOn;
+
+      if (hissOn) {
+        tone(SPEAKER_PIN, random(3000, 5000));
+        toneStep++;
+      } else {
+        noTone(SPEAKER_PIN);
+      }
+
+      if (toneStep >= 60) {
+        noTone(SPEAKER_PIN);
+        beginPause();
+      }
+      break;
+    }
+
+    case PAUSE: {
+      if (now - stateStart >= pauseLen) {
+        state = IDLE;
+        if (!autoLoop) Serial.println("Done.");
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
+}
