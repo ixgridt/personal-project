@@ -1,0 +1,698 @@
+/*
+  Smart Bin Test Sketch (Arduino Uno)  -- CORRECTED
+
+  Features:
+   1. Front ultrasonic sensor detects a hand within 5 cm -> lid servo opens
+      the lid, holds it open, then closes it.
+   2. Two side ultrasonic sensors watch the trash level with a filtered,
+      noise-tolerant detector (see FULL DETECTION below).
+   3. When full, the bin drives back and forth (4 DC motors), opens and
+      closes the lid, and wags its servo tail. Repeats every few seconds.
+      BEFORE the aggressive routine, a ONE-TIME gentle growing tail wag
+      runs (WAG_GROW_DURATION_MS). The intro runs once per full-bin event.
+   4. STOP: hold your hand within 5 cm of the front sensor for 5 seconds.
+      All movement pauses while your hand is there. After 5 seconds the side
+      sensors are checked:
+        - trash is out   -> the sequence stops and the bin re-arms
+        - trash still in -> movement stays paused until you remove your
+                            hand, then the bin keeps moving
+   5. Removing the trash (side sensors read far for 3 s) also stops it.
+
+  BOOT BEHAVIOR
+   The bin must see the side sensors read "far" at least once since boot
+   before the near-timer can start. This prevents a bin that powers on with
+   trash already inside (or sensors blocked) from immediately going into the
+   full routine and driving the motors. Remove the trash once after boot to
+   arm it; from then on it behaves normally.
+
+  FULL DETECTION (side sensors)
+   - Each reading is the MEDIAN of several pings, so single bad echoes
+     and servo-induced timing glitches are ignored.
+   - Hysteresis: trash becomes "near" at <= 5 cm and only stops being near
+     once it is > 8 cm, so readings hovering around 5 cm don't flicker.
+     This same 5-8 cm band is used by the emergency stop check
+     (trashStillPresent), so both paths always agree.
+   - By default a reading with 3+ missed pings is treated as "far" so the
+     bin can re-arm when the trash is removed. Set HOLD_STATE_ON_NO_ECHO to
+     true if your sensor misbehaves while trash is pressed against it.
+   - The timer counts time spent near (10 s in TEST_MODE, 5 min otherwise).
+     Brief gaps (trash shifting) are tolerated; only a gap longer than
+     GAP_TOLERANCE_MS resets it.
+   - The timer is paused while the lid is open and for a few seconds after
+     it closes, so trash being dropped in doesn't count.
+   - "Emptied" must be seen continuously for a few seconds before the bin
+     re-arms.
+
+  TESTING THE FULL SEQUENCE
+   Open the Serial Monitor (9600 baud, any line ending), send 'f' to pretend
+   the bin is full, and 'r' to reset. 'r' is also honored while the full
+   routine is running (checked between motor steps). Hold a hand at the
+   front sensor for 5 s to test the stop (the check uses the real side
+   sensors, so with no trash near them the sequence stops; with trash near
+   them it continues after you remove your hand).
+
+  WIRING
+   Lid servo          signal -> A3
+   Tail servo         signal -> A0
+   Front HC-SR04      TRIG -> A2, ECHO -> A1
+   Side HC-SR04 #1    TRIG -> 12, ECHO -> 13
+   Side HC-SR04 #2    TRIG -> 11, ECHO -> A5
+   Left motors        B: 1A -> D5, 1B -> D4     A: 1A -> D3, 1B -> D2
+   Right motors       B: 1A -> D8, 1B -> D7     A: 1A -> A4, 1B -> D6
+   All grounds must be common (Arduino, sensors, motor drivers, battery).
+
+  NOTE: Motors run at full speed (digital on/off). The 1B pins used for
+  reverse (D2, D4, D7, D8) aren't PWM pins, and the Servo library disables
+  PWM on D9 and D10, so speed control isn't possible with this pin layout.
+
+  NOTE (tail servo): the tail is driven with Servo::write() (default 0-180
+  range). The lid uses writeMicroseconds() with a 270-degree mapping. If
+  your tail servo is a 270-degree unit, switch wagTail()/serviceGentleIntro()
+  to writeMicroseconds() with the same SERVO_MIN_US/SERVO_MAX_US mapping
+  used for the lid.
+*/
+
+#include <Servo.h>
+
+// ---------- TEST MODE ----------
+const bool TEST_MODE = true;
+
+// ---------- Pins ----------
+const int SERVO_PIN = A3;      // lid servo
+const int TAIL_PIN  = A0;      // tail servo
+
+const int FRONT_TRIG = A2;
+const int FRONT_ECHO = A1;
+
+const int SIDE_TRIG[2] = {12, 11};
+const int SIDE_ECHO[2] = {13, A5};
+
+const int LEFT_1A[2]  = {5, 3};
+const int LEFT_1B[2]  = {4, 2};
+const int RIGHT_1A[2] = {8, A4};
+const int RIGHT_1B[2] = {7, 6};
+
+const bool LEFT_REVERSED  = false;
+const bool RIGHT_REVERSED = false;
+
+// ---------- Settings ----------
+const int LID_CLOSED_ANGLE = 180;
+const int LID_OPEN_ANGLE   = 30;
+
+const int LID_SERVO_RANGE_DEG = 270;
+const int SERVO_MIN_US = 500;
+const int SERVO_MAX_US = 2500;
+
+const int TAIL_CENTER = 90;
+const int TAIL_LEFT   = 55;
+const int TAIL_RIGHT  = 125;
+const unsigned long TAIL_WAG_MS = 150;
+
+const float OPEN_DISTANCE_CM = 5.0;
+const unsigned long LID_OPEN_TIME_MS = 3000;
+const unsigned long STOP_HOLD_MS = 5000UL;
+const unsigned long HAND_GAP_TOLERANCE_MS = 800;
+
+// --- Full detection ---
+const float FULL_DISTANCE_CM = 5.0;        // enter "near" at <= 5 cm
+const float FULL_CLEAR_DISTANCE_CM = 8.0;  // leave "near" at > 8 cm
+const unsigned long FULL_TIME_MS = TEST_MODE ? 10000UL : 300000UL;
+const bool REQUIRE_BOTH_SENSORS = false;
+const bool HOLD_STATE_ON_NO_ECHO = false;
+
+const unsigned long SIDE_INTERVAL_MS = 1000;
+const int SIDE_SAMPLES = 5;
+const int SIDE_MIN_VALID = 3;
+const unsigned long GAP_TOLERANCE_MS = 5000;
+const unsigned long SETTLE_MS = 3000;
+const unsigned long EMPTY_CONFIRM_MS = 3000;
+
+// HC-SR04 max useful range is ~4 m -> ~23 ms round trip.
+const unsigned long ECHO_TIMEOUT_US = 25000UL;
+
+const unsigned long MOVE_STEP_MS = 600;
+const int SHAKE_CYCLES = 3;
+const unsigned long FULL_REPEAT_MS = 500;
+
+const unsigned long SENSOR_INTERVAL_MS = 100;
+
+// --- One-time gentle growing wag intro ---
+const unsigned long WAG_GROW_DURATION_MS = 4000;
+const unsigned long WAG_GROW_INTERVAL_MS = 140;
+const int WAG_GROW_MIN_OFFSET = 5;
+const int WAG_GROW_MAX_OFFSET = 35;
+
+// ---------- State ----------
+Servo lid;
+Servo tail;
+bool lidOpen = false;
+unsigned long lidOpenedAt = 0;
+unsigned long lidClosedAt = 0;
+
+bool isFull = false;
+bool silenced = false;
+bool simulateFull = false;
+unsigned long lastFullRoutine = 0;
+
+bool sideNear[2] = {false, false};
+float sideDist[2] = {-1, -1};
+unsigned long nearMs = 0;
+unsigned long notNearMs = 0;
+unsigned long lastSideCheck = 0;
+
+float frontDist = -1;
+unsigned long handSince = 0;
+unsigned long lastHandSeen = 0;
+bool handLockout = false;
+
+unsigned long lastFrontCheck = 0;
+unsigned long lastPrint = 0;
+
+// --- Intro-wag state ---
+bool gentleIntroDone = false;
+unsigned long gentleIntroStart = 0;
+unsigned long gentleIntroLastSwing = 0;
+bool gentleIntroToRight = false;
+
+// --- Boot-time arm state ---
+// Must see "far" at least once since boot (or since the last empty)
+// before the near-timer is allowed to accumulate. This prevents a bin
+// that powers on with trash already inside (or sensors blocked) from
+// immediately going into the full routine and driving the motors.
+bool seenFarSinceBoot = false;
+
+// ---------- Ultrasonic ----------
+float readDistanceCm(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+
+  unsigned long duration = pulseIn(echoPin, HIGH, ECHO_TIMEOUT_US);
+  if (duration == 0) return -1;
+  return duration * 0.0343 / 2.0;
+}
+
+float readFilteredCm(int trigPin, int echoPin) {
+  float vals[SIDE_SAMPLES];
+  int n = 0;
+  for (int i = 0; i < SIDE_SAMPLES; i++) {
+    float d = readDistanceCm(trigPin, echoPin);
+    if (d > 0) vals[n++] = d;
+    delay(20);
+  }
+  if (n < SIDE_MIN_VALID) return -1;
+
+  // Insertion sort (n is tiny).
+  for (int i = 1; i < n; i++) {
+    float key = vals[i];
+    int j = i - 1;
+    while (j >= 0 && vals[j] > key) {
+      vals[j + 1] = vals[j];
+      j--;
+    }
+    vals[j + 1] = key;
+  }
+  return vals[n / 2];
+}
+
+// ---------- Lid ----------
+void lidWrite(int angle) {
+  angle = constrain(angle, 0, LID_SERVO_RANGE_DEG);
+  lid.writeMicroseconds(map(angle, 0, LID_SERVO_RANGE_DEG, SERVO_MIN_US, SERVO_MAX_US));
+}
+
+void openLid() {
+  lidWrite(LID_OPEN_ANGLE);
+  lidOpen = true;
+  lidOpenedAt = millis();
+  Serial.println("Lid: OPEN");
+}
+
+void closeLid() {
+  lidWrite(LID_CLOSED_ANGLE);
+  lidOpen = false;
+  lidClosedAt = millis();
+  Serial.println("Lid: CLOSED");
+}
+
+// ---------- Tail ----------
+void tailCenter() {
+  tail.write(TAIL_CENTER);
+}
+
+void wagTail() {
+  static unsigned long lastSwing = 0;
+  static bool toRight = false;
+  if (millis() - lastSwing >= TAIL_WAG_MS) {
+    lastSwing = millis();
+    toRight = !toRight;
+    tail.write(toRight ? TAIL_RIGHT : TAIL_LEFT);
+  }
+}
+
+// One-time gentle wag whose amplitude grows over WAG_GROW_DURATION_MS.
+// Returns true while still running; call repeatedly.
+bool serviceGentleIntro() {
+  if (gentleIntroDone) return false;
+
+  unsigned long now = millis();
+  if (gentleIntroStart == 0) {
+    gentleIntroStart = now;
+    gentleIntroLastSwing = now;
+    gentleIntroToRight = false;
+  }
+
+  unsigned long elapsed = now - gentleIntroStart;
+  if (elapsed >= WAG_GROW_DURATION_MS) {
+    tailCenter();
+    gentleIntroDone = true;
+    return false;
+  }
+
+  float t = (float)elapsed / (float)WAG_GROW_DURATION_MS;
+  if (t > 1.0f) t = 1.0f;
+  int offset = WAG_GROW_MIN_OFFSET +
+               (int)((WAG_GROW_MAX_OFFSET - WAG_GROW_MIN_OFFSET) * t);
+
+  if (now - gentleIntroLastSwing >= WAG_GROW_INTERVAL_MS) {
+    gentleIntroLastSwing = now;
+    gentleIntroToRight = !gentleIntroToRight;
+    tail.write(gentleIntroToRight ? (TAIL_CENTER + offset)
+                                  : (TAIL_CENTER - offset));
+  }
+  return true;
+}
+
+// Reset the intro so the next full-bin event gets its own gentle intro.
+void resetGentleIntro() {
+  gentleIntroDone = false;
+  gentleIntroStart = 0;
+  gentleIntroLastSwing = 0;
+  gentleIntroToRight = false;
+}
+
+// ---------- Motors ----------
+void setSide(const int pinsA[2], const int pinsB[2], int dir, bool reversed) {
+  if (reversed) dir = -dir;
+  for (int i = 0; i < 2; i++) {
+    digitalWrite(pinsA[i], dir > 0 ? HIGH : LOW);
+    digitalWrite(pinsB[i], dir < 0 ? HIGH : LOW);
+  }
+}
+
+void stopMotors() {
+  setSide(LEFT_1A,  LEFT_1B,  0, LEFT_REVERSED);
+  setSide(RIGHT_1A, RIGHT_1B, 0, RIGHT_REVERSED);
+}
+
+void driveForward() {
+  setSide(LEFT_1A,  LEFT_1B,  1, LEFT_REVERSED);
+  setSide(RIGHT_1A, RIGHT_1B, 1, RIGHT_REVERSED);
+}
+
+void driveBackward() {
+  setSide(LEFT_1A,  LEFT_1B,  -1, LEFT_REVERSED);
+  setSide(RIGHT_1A, RIGHT_1B, -1, RIGHT_REVERSED);
+}
+
+// ---------- Full detection ----------
+void resetFullDetection() {
+  nearMs = 0;
+  notNearMs = 0;
+}
+
+// Hysteresis: near at <= FULL_DISTANCE_CM (5 cm),
+//             stays near until > FULL_CLEAR_DISTANCE_CM (8 cm).
+void updateNearState(int i, float d) {
+  if (d < 0) {
+    if (!HOLD_STATE_ON_NO_ECHO) sideNear[i] = false;
+    return;
+  }
+  if (sideNear[i]) {
+    if (d > FULL_CLEAR_DISTANCE_CM) sideNear[i] = false;
+  } else {
+    if (d <= FULL_DISTANCE_CM) sideNear[i] = true;
+  }
+}
+
+void updateFullDetection(unsigned long now) {
+  unsigned long dt = now - lastSideCheck;
+  if (dt > 2 * SIDE_INTERVAL_MS) dt = 2 * SIDE_INTERVAL_MS;
+  lastSideCheck = now;
+
+  for (int i = 0; i < 2; i++) {
+    sideDist[i] = readFilteredCm(SIDE_TRIG[i], SIDE_ECHO[i]);
+    updateNearState(i, sideDist[i]);
+  }
+
+  bool trashNear = simulateFull ||
+                   (REQUIRE_BOTH_SENSORS ? (sideNear[0] && sideNear[1])
+                                         : (sideNear[0] || sideNear[1]));
+
+  if (isFull || silenced) {
+    if (trashNear) notNearMs = 0;
+    else notNearMs += dt;
+
+    if (notNearMs >= EMPTY_CONFIRM_MS) {
+      Serial.println("Bin emptied -> re-armed.");
+      isFull = false;
+      silenced = false;
+      resetFullDetection();
+      resetGentleIntro();
+      seenFarSinceBoot = true;   // it's empty now, so we've seen far
+    }
+    return;
+  }
+
+  bool blocked = lidOpen || (now - lidClosedAt < SETTLE_MS);
+  if (blocked) return;
+
+  // FIX: remember when we've seen the bin empty at least once since boot.
+  // A bin that powers on with trash already in it will NOT accumulate
+  // near-time until the trash has been removed once (or 'r' is sent).
+  if (!trashNear) seenFarSinceBoot = true;
+
+  if (trashNear && seenFarSinceBoot) {
+    nearMs += dt;
+    notNearMs = 0;
+    if (nearMs >= FULL_TIME_MS) {
+      isFull = true;
+      handSince = 0;
+      lastFullRoutine = 0;
+      Serial.println("Bin is FULL.");
+    }
+  } else {
+    notNearMs += dt;
+    if (notNearMs > GAP_TOLERANCE_MS) nearMs = 0;
+  }
+}
+
+// ---------- Stop-by-hand logic ----------
+bool handHeldLongEnough(float d) {
+  unsigned long now = millis();
+  bool handNow = (d > 0 && d <= OPEN_DISTANCE_CM);
+
+  if (handLockout) {
+    if (!handNow) {
+      handLockout = false;
+      handSince = 0;
+      lastHandSeen = 0;
+    }
+    return false;
+  }
+
+  if (handNow) {
+    if (handSince == 0) handSince = now;
+    lastHandSeen = now;
+  } else if (handSince != 0 && now - lastHandSeen > HAND_GAP_TOLERANCE_MS) {
+    handSince = 0;
+  }
+  return (handSince != 0 && now - handSince >= STOP_HOLD_MS);
+}
+
+// Uses the SAME 5-8 cm hysteresis band as the normal detector:
+//   near at <= FULL_DISTANCE_CM (5 cm),
+//   stays near until > FULL_CLEAR_DISTANCE_CM (8 cm).
+bool trashStillPresent() {
+  for (int i = 0; i < 2; i++) {
+    sideDist[i] = readFilteredCm(SIDE_TRIG[i], SIDE_ECHO[i]);
+    updateNearState(i, sideDist[i]);
+  }
+  return REQUIRE_BOTH_SENSORS ? (sideNear[0] && sideNear[1])
+                              : (sideNear[0] || sideNear[1]);
+}
+
+void stopFullSequence() {
+  stopMotors();
+  closeLid();
+  tailCenter();
+  isFull = false;
+  silenced = false;
+  simulateFull = false;
+  resetFullDetection();
+  handSince = 0;
+  lastHandSeen = 0;
+  handLockout = false;
+  resetGentleIntro();
+  seenFarSinceBoot = true;   // trash is out, so we've seen far
+  Serial.println("Trash is out -> sequence STOPPED and re-armed.");
+}
+
+bool tryStopSequence() {
+  stopMotors();
+  Serial.println("Hand held -> checking that the trash is out...");
+
+  if (!trashStillPresent()) {
+    stopFullSequence();
+    return true;
+  }
+
+  Serial.print("Trash still detected (Side1 ");
+  Serial.print(sideDist[0], 1);
+  Serial.print(" cm, Side2 ");
+  Serial.print(sideDist[1], 1);
+  Serial.println(" cm) -> will resume once the hand is removed.");
+  handSince = 0;
+  lastHandSeen = 0;
+  handLockout = true;
+  return false;
+}
+
+// Drive step that wags the tail and watches the front sensor.
+// Also polls serial so 'r' works during the routine.
+// Returns true if the sequence was stopped (caller should return).
+bool waitAndWatch(unsigned long ms, int dir) {
+  unsigned long remaining = ms;
+  unsigned long last = millis();
+  bool paused = false;
+
+  while (remaining > 0) {
+    handleSerialCommands();
+    if (!isFull) {
+      stopMotors();
+      tailCenter();
+      return true;
+    }
+
+    float d = readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+
+    if (handHeldLongEnough(d)) {
+      if (tryStopSequence()) return true;
+    }
+
+    bool holdStill = (handSince != 0) || handLockout;
+
+    if (holdStill) {
+      if (!paused) {
+        stopMotors();
+        tailCenter();
+        paused = true;
+      }
+    } else {
+      wagTail();
+      if (paused) {
+        if (dir > 0) driveForward(); else driveBackward();
+        paused = false;
+      }
+    }
+
+    unsigned long now = millis();
+    unsigned long dt = now - last;
+    last = now;
+
+    if (!holdStill) {
+      remaining = (dt >= remaining) ? 0 : remaining - dt;
+    }
+    delay(30);
+  }
+  return false;
+}
+
+// Full-bin routine: gentle intro wag once, then the aggressive routine.
+void fullBinRoutine() {
+  // --- One-time gentle growing tail wag intro ---
+  if (!gentleIntroDone) {
+    Serial.println("BIN FULL -> gentle intro wag");
+    while (!gentleIntroDone) {
+      handleSerialCommands();
+      if (!isFull) { tailCenter(); return; }
+
+      float d = readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+      if (handHeldLongEnough(d)) {
+        if (tryStopSequence()) { tailCenter(); return; }
+      }
+      if (handSince != 0 || handLockout) {
+        tailCenter();
+        delay(30);
+        continue;
+      }
+      serviceGentleIntro();
+      delay(30);
+    }
+    tailCenter();
+  }
+
+  // --- Normal aggressive routine ---
+  Serial.println("BIN FULL -> back and forth + lid open/close + tail wag");
+  for (int i = 0; i < SHAKE_CYCLES; i++) {
+    handleSerialCommands();
+    if (!isFull) { closeLid(); stopMotors(); tailCenter(); return; }
+
+    openLid();
+    driveForward();
+    if (waitAndWatch(MOVE_STEP_MS, 1)) return;
+    stopMotors();
+
+    handleSerialCommands();
+    if (!isFull) { closeLid(); stopMotors(); tailCenter(); return; }
+
+    closeLid();
+    driveBackward();
+    if (waitAndWatch(MOVE_STEP_MS, -1)) return;
+    stopMotors();
+
+    if (millis() - lastSideCheck >= SIDE_INTERVAL_MS) {
+      updateFullDetection(millis());
+      if (!isFull) {
+        closeLid();
+        tailCenter();
+        Serial.println("Trash removed -> routine stopped.");
+        return;
+      }
+    }
+  }
+  closeLid();
+  stopMotors();
+  tailCenter();
+  Serial.println("Routine complete.");
+}
+
+// ---------- Serial test commands ----------
+void handleSerialCommands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'f' || c == 'F') {
+      simulateFull = true;
+      silenced = false;
+      isFull = true;
+      handSince = 0;
+      lastHandSeen = 0;
+      handLockout = false;
+      lastFullRoutine = 0;
+      notNearMs = 0;
+      seenFarSinceBoot = true;   // 'f' explicitly forces a full test
+      resetGentleIntro();
+      Serial.println("TEST: simulating FULL bin.");
+    } else if (c == 'r' || c == 'R') {
+      simulateFull = false;
+      silenced = false;
+      isFull = false;
+      handLockout = false;
+      handSince = 0;
+      lastHandSeen = 0;
+      sideNear[0] = sideNear[1] = false;
+      resetFullDetection();
+      stopMotors();
+      closeLid();
+      tailCenter();
+      resetGentleIntro();
+      seenFarSinceBoot = true;   // 'r' explicitly arms the bin
+      Serial.println("TEST: simulation reset.");
+    }
+  }
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(FRONT_TRIG, OUTPUT);
+  pinMode(FRONT_ECHO, INPUT);
+  for (int i = 0; i < 2; i++) {
+    pinMode(SIDE_TRIG[i], OUTPUT);
+    pinMode(SIDE_ECHO[i], INPUT);
+    pinMode(LEFT_1A[i], OUTPUT);
+    pinMode(LEFT_1B[i], OUTPUT);
+    pinMode(RIGHT_1A[i], OUTPUT);
+    pinMode(RIGHT_1B[i], OUTPUT);
+  }
+  stopMotors();
+
+  lid.attach(SERVO_PIN, SERVO_MIN_US, SERVO_MAX_US);
+  tail.attach(TAIL_PIN);
+  closeLid();
+  tailCenter();
+
+  lastSideCheck = millis();
+  seenFarSinceBoot = false;   // explicit: bin is NOT armed until it sees far
+
+  Serial.println("Smart bin test started.");
+  Serial.print("Full timer: ");
+  Serial.print(FULL_TIME_MS / 1000);
+  Serial.println(TEST_MODE ? " seconds of near-time (TEST MODE)"
+                           : " seconds of near-time");
+  Serial.print("Stop hold: ");
+  Serial.print(STOP_HOLD_MS / 1000);
+  Serial.println(" seconds");
+  Serial.println("Send 'f' to simulate a full bin, 'r' to reset.");
+  Serial.println("NOTE: bin is disarmed until side sensors see 'far' once.");
+}
+
+// ---------- Loop ----------
+void loop() {
+  unsigned long now = millis();
+  handleSerialCommands();
+
+  if (!isFull && lidOpen && now - lidOpenedAt >= LID_OPEN_TIME_MS) {
+    closeLid();
+  }
+
+  if (now - lastFrontCheck >= SENSOR_INTERVAL_MS) {
+    lastFrontCheck = now;
+    frontDist = readDistanceCm(FRONT_TRIG, FRONT_ECHO);
+    bool handNear = (frontDist > 0 && frontDist <= OPEN_DISTANCE_CM);
+
+    if (isFull) {
+      if (handHeldLongEnough(frontDist)) {
+        tryStopSequence();
+      }
+    } else {
+      handSince = 0;
+      if (handNear) {
+        if (!lidOpen) {
+          openLid();
+        } else {
+          lidOpenedAt = now;
+        }
+      }
+    }
+  }
+
+  if (now - lastSideCheck >= SIDE_INTERVAL_MS) {
+    updateFullDetection(now);
+  }
+
+  now = millis();
+  if (isFull && (lastFullRoutine == 0 || now - lastFullRoutine >= FULL_REPEAT_MS)) {
+    fullBinRoutine();
+    lastFullRoutine = millis();
+  }
+
+  if (now - lastPrint >= 500) {
+    lastPrint = now;
+    Serial.print("Front: "); Serial.print(frontDist, 1);
+    Serial.print(" cm | Side1: "); Serial.print(sideDist[0], 1);
+    Serial.print(sideNear[0] ? " (near)" : " (far)");
+    Serial.print(" | Side2: "); Serial.print(sideDist[1], 1);
+    Serial.print(sideNear[1] ? " (near)" : " (far)");
+    Serial.print(" | Near time: "); Serial.print(nearMs / 1000);
+    Serial.print("s | Hand hold: ");
+    Serial.print(handSince ? (now - handSince) / 1000 : 0);
+    Serial.print("s | Full: "); Serial.print(isFull ? "YES" : "no");
+    Serial.print(" | Silenced: "); Serial.print(silenced ? "YES" : "no");
+    Serial.print(" | Lockout: "); Serial.print(handLockout ? "YES" : "no");
+    Serial.print(" | Armed: "); Serial.println(seenFarSinceBoot ? "YES" : "no");
+  }
+}
