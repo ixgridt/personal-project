@@ -31,8 +31,12 @@
    Front HC-SR04      TRIG -> A2, ECHO -> A1
    Side HC-SR04 #1    TRIG -> 12, ECHO -> 13
    Side HC-SR04 #2    TRIG -> 11, ECHO -> A5
-   Left motors        B: 1A -> D5, 1B -> D4     A: 1A -> D3, 1B -> D2
-   Right motors       B: 1A -> D8, 1B -> D7     A: 1A -> A4, 1B -> D6
+
+   Left  motor B      1A -> D3,  1B -> D2
+   Left  motor A      1A -> D4,  1B -> D5
+   Right motor B      1A -> D8,  1B -> D7
+   Right motor A      1A -> A4,  1B -> D6
+
    SPEAKER            -> D9   (NPN driver + 1k base resistor recommended)
    All grounds must be common.
 
@@ -56,13 +60,20 @@ const int FRONT_ECHO = A1;
 const int SIDE_TRIG[2] = {12, 11};
 const int SIDE_ECHO[2] = {13, A5};
 
-const int LEFT_1A[2]  = {5, 3};
-const int LEFT_1B[2]  = {4, 2};
+// Left side:  B motor = {3,2},  A motor = {4,5}
+const int LEFT_1A[2]  = {3, 4};
+const int LEFT_1B[2]  = {2, 5};
+
+// Right side: B motor = {8,7},  A motor = {A4,6}    
 const int RIGHT_1A[2] = {8, A4};
 const int RIGHT_1B[2] = {7, 6};
 
-const bool LEFT_REVERSED  = false;
-const bool RIGHT_REVERSED = false;
+// ---------- Per-motor direction flags ----------
+// Flip any of these to true if that wheel spins the wrong way for "forward".
+const bool LEFT_B_REVERSED  = false;   // D3 / D2
+const bool LEFT_A_REVERSED  = false;   // D4 / D5
+const bool RIGHT_B_REVERSED = false;   // D8 / D7
+const bool RIGHT_A_REVERSED = false;   // A4 / D6
 
 const int SPEAKER_PIN = 9;
 
@@ -429,27 +440,31 @@ void resetGentleIntro() {
 }
 
 // ---------- Motors ----------
-void setSide(const int pinsA[2], const int pinsB[2], int dir, bool reversed) {
+void setMotor(int pinA, int pinB, int dir, bool reversed) {
   if (reversed) dir = -dir;
-  for (int i = 0; i < 2; i++) {
-    digitalWrite(pinsA[i], dir > 0 ? HIGH : LOW);
-    digitalWrite(pinsB[i], dir < 0 ? HIGH : LOW);
-  }
+  digitalWrite(pinA, dir > 0 ? HIGH : LOW);
+  digitalWrite(pinB, dir < 0 ? HIGH : LOW);
 }
 
 void stopMotors() {
-  setSide(LEFT_1A,  LEFT_1B,  0, LEFT_REVERSED);
-  setSide(RIGHT_1A, RIGHT_1B, 0, RIGHT_REVERSED);
+  setMotor(LEFT_1A[0],  LEFT_1B[0],  0, LEFT_B_REVERSED);
+  setMotor(LEFT_1A[1],  LEFT_1B[1],  0, LEFT_A_REVERSED);
+  setMotor(RIGHT_1A[0], RIGHT_1B[0], 0, RIGHT_B_REVERSED);
+  setMotor(RIGHT_1A[1], RIGHT_1B[1], 0, RIGHT_A_REVERSED);
 }
 
 void driveForward() {
-  setSide(LEFT_1A,  LEFT_1B,  1, LEFT_REVERSED);
-  setSide(RIGHT_1A, RIGHT_1B, 1, RIGHT_REVERSED);
+  setMotor(LEFT_1A[0],  LEFT_1B[0],  1, LEFT_B_REVERSED);
+  setMotor(LEFT_1A[1],  LEFT_1B[1],  1, LEFT_A_REVERSED);
+  setMotor(RIGHT_1A[0], RIGHT_1B[0], 1, RIGHT_B_REVERSED);
+  setMotor(RIGHT_1A[1], RIGHT_1B[1], 1, RIGHT_A_REVERSED);
 }
 
 void driveBackward() {
-  setSide(LEFT_1A,  LEFT_1B,  -1, LEFT_REVERSED);
-  setSide(RIGHT_1A, RIGHT_1B, -1, RIGHT_REVERSED);
+  setMotor(LEFT_1A[0],  LEFT_1B[0],  -1, LEFT_B_REVERSED);
+  setMotor(LEFT_1A[1],  LEFT_1B[1],  -1, LEFT_A_REVERSED);
+  setMotor(RIGHT_1A[0], RIGHT_1B[0], -1, RIGHT_B_REVERSED);
+  setMotor(RIGHT_1A[1], RIGHT_1B[1], -1, RIGHT_A_REVERSED);
 }
 
 // ---------- Full detection ----------
